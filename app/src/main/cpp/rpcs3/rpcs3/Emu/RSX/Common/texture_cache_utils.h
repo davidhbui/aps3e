@@ -1063,6 +1063,7 @@ namespace rsx
 		bool dirty = true;
 		bool triggered_exists_callbacks = false;
 		bool triggered_unreleased_callbacks = false;
+		bool is_replacement_section = false; // holds a texture-replacement image; matches() ignores format for it
 
 	protected:
 
@@ -1147,6 +1148,7 @@ namespace rsx
 			gcm_format = 0;
 			pack_unpack_swap_bytes = false;
 			swizzled = false;
+			is_replacement_section = false;
 
 			sync_timestamp = 0ull;
 			synchronized = false;
@@ -1715,6 +1717,13 @@ namespace rsx
 			gcm_format = format;
 		}
 
+		// Texture-replacement marker. A replacement section holds an A8R8G8B8 image in
+		// place of the game's texture; its recorded format is therefore A8R8G8B8 (so the
+		// upload/re-upload path stays consistent), but matches() below ignores the format
+		// check for it, so the game's original-format lookup still finds and reuses it.
+		void set_is_replacement(bool value) { is_replacement_section = value; }
+		bool is_replacement() const { return is_replacement_section; }
+
 		void set_swizzled(bool is_swizzled)
 		{
 			swizzled = is_swizzled;
@@ -1814,7 +1823,10 @@ namespace rsx
 			if (!valid_range())
 				return false;
 
-			if (format && gcm_format != format)
+			// Replacement sections store an A8R8G8B8 image but stand in for a texture of
+			// the game's original (possibly compressed) format, so skip the format check
+			// for them — dimensions still gate the match.
+			if (format && gcm_format != format && !is_replacement_section)
 				return false;
 
 			if (!width && !height && !depth && !mipmaps)

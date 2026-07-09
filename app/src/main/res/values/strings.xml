@@ -446,6 +446,10 @@ Translation qwen3
 	</string-array>
 	<string name="emulator_settings_video_write_color_buffers">Write Color Buffers</string>
 	<string name="emulator_settings_video_write_depth_buffer">Write Depth Buffer</string>
+	<string name="emulator_settings_video_texture_dump">Dump Textures</string>
+	<string name="emulator_settings_video_texture_dump_summary">Save game textures as PNG to texture_dump/&lt;title id&gt; (named by content hash)</string>
+	<string name="emulator_settings_video_texture_replace">Texture Replacement</string>
+	<string name="emulator_settings_video_texture_replace_summary">Load replacement PNGs from texture_replace/&lt;title id&gt; matching the dumped hash</string>
 	<string name="emulator_settings_video_read_color_buffers">Read Color Buffers</string>
 	<string name="emulator_settings_video_read_depth_buffer">Read Depth Buffer</string>
 	<string name="emulator_settings_video_handle_rsx_memory_tiling">Handle RSX Memory Tiling</string>

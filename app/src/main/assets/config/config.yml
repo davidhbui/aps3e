@@ -83,6 +83,8 @@ Video:
   VSync Mode: Disabled
   Write Color Buffers: false
   Write Depth Buffer: false
+  Texture Dump: false
+  Texture Replacement: false
   Read Color Buffers: false
   Read Depth Buffer: false
   Handle RSX Memory Tiling: false

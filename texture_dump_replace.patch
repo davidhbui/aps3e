@@ -1,0 +1,953 @@
+# ============================================================================
+# aPS3e texture dump & replacement feature (main4 / engine 2.40)
+# Target: All-Pro Football 2K8 (BLUS30049) with 1:1 HD texture packs.
+#
+# WHAT IT DOES
+#   - Texture Dump:        writes every shader-read texture to
+#                          <config>/texture_dump/<title>/<hash>.png
+#   - Texture Replacement: substitutes <config>/texture_replace/<title>/<hash>.png
+#                          for the game's texture (1:1 dimensions only).
+#   Both are gated by Video settings toggles (off by default).
+#
+# PERFORMANCE FIXES (the hard part — order they were found)
+#   1. Residency, not hashing, was the real cost. Replacement sections were being
+#      re-uploaded hundreds of times per frame. Two root causes:
+#        a. unprotect() made sections invisible to the fast-path cache search
+#           (find_texture_from_range only traverses LOCKED sections and rejects
+#           any failing sync_protection()). FIX: keep replacement sections
+#           write-protected like normal textures.
+#        b. swizzle-flag mismatch: replacements upload linear (swizzled=false) but
+#           the game's original is swizzled, so fast_texture_search dirtied the
+#           section every frame. FIX: is_replacement() bypass on the swizzle check
+#           in texture_cache.h (replacement data is already ready-to-sample).
+#      Result: a static replacement uploads ONCE, then is a normal cache hit.
+#   2. Dimension gate: skip the O(texture-size) content hash unless some 1:1
+#      replacement actually has those dimensions (has_replacement_for_dims()).
+#   3. Directory pre-scan into in-memory sets (no per-texture fs::exists disk I/O).
+#   4. Per-address hash cache (hash_texture_cached): a texture whose bytes are
+#      unchanged reuses its hash instead of re-scanning megabytes every frame.
+#
+# NOTES
+#   - Runs on the STOCK Qualcomm driver (to match the official app, which disables
+#     the custom driver for this title via its per-game config). T28 Turnip works
+#     too; T23 crashes this self-built binary.
+#   - is_replacement flag lives on cached_texture_section (texture_cache_utils.h)
+#     and makes matches() ignore the gcm_format difference.
+# ============================================================================
+
+diff --git a/app/src/main/cpp/rpcs3/rpcs3/Emu/CMakeLists.txt b/app/src/main/cpp/rpcs3/rpcs3/Emu/CMakeLists.txt
+index 623ac8e3..bd077ecb 100644
+--- a/app/src/main/cpp/rpcs3/rpcs3/Emu/CMakeLists.txt
++++ b/app/src/main/cpp/rpcs3/rpcs3/Emu/CMakeLists.txt
+@@ -472,6 +472,7 @@ target_sources(rpcs3_emu PRIVATE
+     RSX/Common/surface_store.cpp
+     RSX/Common/TextureUtils.cpp
+     RSX/Common/texture_cache.cpp
++    RSX/Common/texture_replace.cpp
+     RSX/Common/texture_cache_types.cpp
+     RSX/Core/RSXContext.cpp
+     RSX/Core/RSXDisplay.cpp
+diff --git a/app/src/main/cpp/rpcs3/rpcs3/Emu/RSX/Common/texture_cache.h b/app/src/main/cpp/rpcs3/rpcs3/Emu/RSX/Common/texture_cache.h
+index 295090a5..659b6116 100644
+--- a/app/src/main/cpp/rpcs3/rpcs3/Emu/RSX/Common/texture_cache.h
++++ b/app/src/main/cpp/rpcs3/rpcs3/Emu/RSX/Common/texture_cache.h
+@@ -1959,11 +1959,14 @@ namespace rsx
+ 						continue;
+ 					}
+ #endif
+-					if (attr.swizzled != cached_texture->is_swizzled())
++					if (attr.swizzled != cached_texture->is_swizzled() && !cached_texture->is_replacement())
+ 					{
+ 						// We can have the correct data in cached_texture but it needs decoding before it can be sampled.
+ 						// Usually a sign of a game bug where the developer forgot to mark the texture correctly the first time we see it.
+ 						// TODO: This section should execute under an exclusive lock, but we're not actually modifying any object references, only flags
++						// NOTE: replacement sections are always uploaded linear/ready-to-sample, so a swizzle
++						// flag mismatch against the game's original texture is expected and must be ignored here;
++						// otherwise the section is dirtied every frame and never stays resident (massive churn).
+ 						rsx_log.warning("A texture was found in cache for address 0x%x, but swizzle flag does not match", attr.address);
+ 						cached_texture->unprotect();
+ 						cached_texture->set_dirty(true);
+diff --git a/app/src/main/cpp/rpcs3/rpcs3/Emu/RSX/Common/texture_cache_utils.h b/app/src/main/cpp/rpcs3/rpcs3/Emu/RSX/Common/texture_cache_utils.h
+index 82c52d86..5bbb6e8d 100644
+--- a/app/src/main/cpp/rpcs3/rpcs3/Emu/RSX/Common/texture_cache_utils.h
++++ b/app/src/main/cpp/rpcs3/rpcs3/Emu/RSX/Common/texture_cache_utils.h
+@@ -1063,6 +1063,7 @@ namespace rsx
+ 		bool dirty = true;
+ 		bool triggered_exists_callbacks = false;
+ 		bool triggered_unreleased_callbacks = false;
++		bool is_replacement_section = false; // holds a texture-replacement image; matches() ignores format for it
+ 
+ 	protected:
+ 
+@@ -1147,6 +1148,7 @@ namespace rsx
+ 			gcm_format = 0;
+ 			pack_unpack_swap_bytes = false;
+ 			swizzled = false;
++			is_replacement_section = false;
+ 
+ 			sync_timestamp = 0ull;
+ 			synchronized = false;
+@@ -1715,6 +1717,13 @@ namespace rsx
+ 			gcm_format = format;
+ 		}
+ 
++		// Texture-replacement marker. A replacement section holds an A8R8G8B8 image in
++		// place of the game's texture; its recorded format is therefore A8R8G8B8 (so the
++		// upload/re-upload path stays consistent), but matches() below ignores the format
++		// check for it, so the game's original-format lookup still finds and reuses it.
++		void set_is_replacement(bool value) { is_replacement_section = value; }
++		bool is_replacement() const { return is_replacement_section; }
++
+ 		void set_swizzled(bool is_swizzled)
+ 		{
+ 			swizzled = is_swizzled;
+@@ -1814,7 +1823,10 @@ namespace rsx
+ 			if (!valid_range())
+ 				return false;
+ 
+-			if (format && gcm_format != format)
++			// Replacement sections store an A8R8G8B8 image but stand in for a texture of
++			// the game's original (possibly compressed) format, so skip the format check
++			// for them — dimensions still gate the match.
++			if (format && gcm_format != format && !is_replacement_section)
+ 				return false;
+ 
+ 			if (!width && !height && !depth && !mipmaps)
+diff --git a/app/src/main/cpp/rpcs3/rpcs3/Emu/RSX/VK/VKTextureCache.cpp b/app/src/main/cpp/rpcs3/rpcs3/Emu/RSX/VK/VKTextureCache.cpp
+index db28235a..87b3e339 100644
+--- a/app/src/main/cpp/rpcs3/rpcs3/Emu/RSX/VK/VKTextureCache.cpp
++++ b/app/src/main/cpp/rpcs3/rpcs3/Emu/RSX/VK/VKTextureCache.cpp
+@@ -3,6 +3,7 @@
+ #include "VKTextureCache.h"
+ #include "VKCompute.h"
+ #include "VKAsyncScheduler.h"
++#include "Emu/RSX/Common/texture_replace.h"
+ 
+ #include "util/asm.hpp"
+ 
+@@ -1013,6 +1014,15 @@ namespace vk
+ 		const rsx::image_section_attributes_t search_desc = { .gcm_format = gcm_format, .width = width, .height = height, .depth = section_depth, .mipmaps = mipmaps };
+ 		const bool allow_dirty = (context != rsx::texture_upload_context::framebuffer_storage);
+ 		cached_texture_section& region = *find_cached_texture(rsx_range, search_desc, true, true, allow_dirty);
++
++		// A texture-replacement section is write-protected, but is_replacement() makes it
++		// match here when the game re-requests the same texture. Unprotect it so it can be
++		// reused in place (its replacement image is kept) instead of tripping !is_locked.
++		if (region.is_locked() && region.is_replacement())
++		{
++			region.unprotect();
++		}
++
+ 		ensure(!region.is_locked());
+ 
+ 		vk::viewable_image* image = nullptr;
+@@ -1202,6 +1212,70 @@ namespace vk
+ 			}
+ 		}
+ 
++		// --- Texture dump / replacement -------------------------------------------------
++		// Only act on real sampled textures (not blit-engine or framebuffer sources).
++		std::vector<rsx::subresource_layout> replaced_layout;
++		bool use_replacement = false;
++		if (context == rsx::texture_upload_context::shader_read &&
++			(g_cfg.video.texture_dump || g_cfg.video.texture_replace) &&
++			!subresource_layout.empty())
++		{
++			// Fast gate: when only replacing (not dumping), skip the O(texture size)
++			// content hash unless some 1:1 replacement actually has these dimensions.
++			// This keeps the hot path free of hashing/disk work for the vast majority
++			// of textures that could never be replaced. Dumping still hashes everything.
++			const bool want_replace = g_cfg.video.texture_replace &&
++				type == rsx::texture_dimension_extended::texture_dimension_2d && // 2D only (cubemaps/3D have extra layers)
++				rsx::texture_replace::has_replacement_for_dims(width, height);
++
++			if (g_cfg.video.texture_dump || want_replace)
++			{
++			const u64 tex_hash = rsx::texture_replace::hash_texture_cached(rsx_range.start, gcm_format, width, height, mipmaps, subresource_layout);
++
++			if (g_cfg.video.texture_dump)
++			{
++				rsx::texture_replace::dump_texture(tex_hash, gcm_format, width, height, swizzled, subresource_layout);
++			}
++
++			rsx::texture_replace::replacement repl;
++			if (want_replace &&
++				rsx::texture_replace::get_replacement(tex_hash, mipmaps, repl) &&
++				repl.mips && !repl.mips->empty() &&
++				repl.width == width && repl.height == height) // 1:1 only: replacement must match the original texture's dimensions
++			{
++				// Substitute the pixels as A8R8G8B8 while keeping the original dimensions,
++				// depth, type and mip count (1:1), so the cache section stays consistent
++				// with the game's texture. Only the source pixel format changes.
++				pitch      = u32(width) * 4;
++				gcm_format = CELL_GCM_TEXTURE_A8R8G8B8;
++				swizzled   = false;
++
++				const u32 mip_levels = static_cast<u32>(repl.mips->size());
++				for (u32 i = 0; i < mip_levels; i++)
++				{
++					const std::vector<u8>& mip = (*repl.mips)[i];
++					const u16 mw = std::max<u16>(1, width >> i);
++					const u16 mh = std::max<u16>(1, height >> i);
++
++					rsx::subresource_layout sl{};
++					sl.data            = rsx::io_buffer(mip.data(), mip.size());
++					sl.width_in_texel  = mw;
++					sl.height_in_texel = mh;
++					sl.width_in_block  = mw;
++					sl.height_in_block = mh;
++					sl.depth           = 1;
++					sl.level           = static_cast<u16>(i);
++					sl.layer           = 0;
++					sl.border          = 0;
++					sl.pitch_in_block  = mw;
++					replaced_layout.push_back(sl);
++				}
++				mipmaps = static_cast<u16>(mip_levels);
++				use_replacement = true;
++			}
++			}
++		}
++
+ 		const bool upload_async = rsx::get_current_renderer()->get_backend_config().supports_asynchronous_compute;
+ 		rsx::flags32_t create_flags = 0;
+ 
+@@ -1226,6 +1300,27 @@ namespace vk
+ 		auto image = section->get_raw_texture();
+ 		image->set_debug_name(fmt::format("Raw Texture @0x%x", rsx_range.start));
+ 
++		bool skip_replacement_upload = false;
++		if (use_replacement)
++		{
++			// If this section was already a replacement (reused across frames), its image
++			// still holds the replacement pixels — a game write only touches guest memory,
++			// not the GPU image — so re-uploading it every frame is redundant. Skip it.
++			skip_replacement_upload = section->is_replacement();
++
++			// Mark as a replacement section: matches() ignores the format check for it,
++			// so the game's original-format lookup still finds and REUSES this section
++			// (dimensions/mips already match) instead of re-creating it every frame.
++			section->set_is_replacement(true);
++
++			// IMPORTANT: keep the section write-protected (as create_new_texture set it up).
++			// The fast-path texture search (find_texture_from_range) only traverses locked
++			// sections and rejects any that fail sync_protection(), so an unprotected section
++			// is invisible to it — every sample would miss and re-upload (catastrophic churn).
++			// Left protected, a static replacement is a normal cache hit after the first frame;
++			// only if the game actually writes this texture's memory does it re-upload.
++		}
++
+ 		vk::enter_uninterruptible();
+ 
+ 		bool input_swizzled = swizzled;
+@@ -1236,13 +1331,20 @@ namespace vk
+ 		}
+ 
+ 		rsx::flags32_t upload_command_flags = initialize_image_layout | upload_contents_inline;
+-		if (context == rsx::texture_upload_context::shader_read && upload_async)
++		if (use_replacement)
++		{
++			// Replacement pixels live in a host heap buffer, not guest VM memory.
++			// source_is_userptr disables the zero-copy/DMA path (which derives a
++			// guest address from the source pointer) and forces a plain CPU copy.
++			upload_command_flags |= source_is_userptr;
++		}
++		else if (context == rsx::texture_upload_context::shader_read && upload_async)
+ 		{
+ 			upload_command_flags |= upload_contents_async;
+ 		}
+ 
+ 		std::vector<rsx::subresource_layout> tmp;
+-		auto p_subresource_layout = &subresource_layout;
++		auto p_subresource_layout = use_replacement ? &replaced_layout : &subresource_layout;
+ 		u32 heap_align = upload_heap_align_default;
+ 
+ 		if (auto tiled_region = rsx::get_current_renderer()->get_tiled_memory_region(rsx_range);
+@@ -1271,8 +1373,11 @@ namespace vk
+ 		}
+ 
+ 		const u16 layer_count = (type == rsx::texture_dimension_extended::texture_dimension_cubemap) ? 6 : 1;
+-		vk::upload_image(cmd, image, *p_subresource_layout, gcm_format, input_swizzled, layer_count, image->aspect(),
+-			*m_texture_upload_heap, heap_align, upload_command_flags);
++		if (!skip_replacement_upload)
++		{
++			vk::upload_image(cmd, image, *p_subresource_layout, gcm_format, input_swizzled, layer_count, image->aspect(),
++				*m_texture_upload_heap, heap_align, upload_command_flags);
++		}
+ 
+ 		vk::leave_uninterruptible();
+ 
+@@ -1461,6 +1566,9 @@ namespace vk
+ 		m_formats_support = device.get_formats_support();
+ 		m_submit_queue = submit_queue;
+ 		m_texture_upload_heap = &upload_heap;
++
++		// Reset per-title texture dump/replacement state for the freshly booted game.
++		rsx::texture_replace::reset();
+ 	}
+ 
+ 	void texture_cache::destroy()
+diff --git a/app/src/main/cpp/rpcs3/rpcs3/Emu/system_config.h b/app/src/main/cpp/rpcs3/rpcs3/Emu/system_config.h
+index cb6e9d3d..83c8477f 100644
+--- a/app/src/main/cpp/rpcs3/rpcs3/Emu/system_config.h
++++ b/app/src/main/cpp/rpcs3/rpcs3/Emu/system_config.h
+@@ -142,6 +142,10 @@ struct cfg_root : cfg::node
+ 
+ 		cfg::_bool write_color_buffers{ this, "Write Color Buffers" };
+ 		cfg::_bool write_depth_buffer{ this, "Write Depth Buffer" };
++
++		// Texture dump / replacement (HD texture pack support)
++		cfg::_bool texture_dump{ this, "Texture Dump", false };          // Write game textures to disk as PNG (named by content hash)
++		cfg::_bool texture_replace{ this, "Texture Replacement", false }; // Load replacement PNGs from disk by matching content hash
+ 		cfg::_bool read_color_buffers{ this, "Read Color Buffers" };
+ 		cfg::_bool read_depth_buffer{ this, "Read Depth Buffer" };
+ 		cfg::_bool handle_tiled_memory{ this, "Handle RSX Memory Tiling", false, true };
+diff --git a/app/src/main/cpp/rpcs3/rpcs3/Emu/RSX/Common/texture_replace.h b/app/src/main/cpp/rpcs3/rpcs3/Emu/RSX/Common/texture_replace.h
+new file mode 100644
+index 00000000..376e7ef5
+--- /dev/null
++++ b/app/src/main/cpp/rpcs3/rpcs3/Emu/RSX/Common/texture_replace.h
+@@ -0,0 +1,61 @@
++#pragma once
++
++// Texture dumping & replacement support (HD texture pack workflow).
++//
++// Dump:     when enabled, every shader-read texture the game uploads is decoded
++//           to RGBA8 and written once as <config>/texture_dump/<title>/<hash>.png
++// Replace:  when enabled, before a texture is uploaded we look for
++//           <config>/texture_replace/<title>/<hash>.png and, if present, upload
++//           that image (as A8R8G8B8) in place of the game's texture.
++//
++// The <hash> is a stable 64-bit content hash of the source texture (mip-0 bytes
++// plus key metadata), so dumped and replacement files line up automatically.
++
++#include <util/types.hpp>
++#include <vector>
++#include "Emu/RSX/Common/TextureUtils.h"
++
++namespace rsx::texture_replace
++{
++	// Stable content hash of a guest texture (mip-0 source bytes + gcm format + dims).
++	u64 hash_texture(u32 gcm_format, u16 width, u16 height, u16 mipmaps,
++		const std::vector<rsx::subresource_layout>& layout);
++
++	// Like hash_texture, but memoised per guest address. A cheap fingerprint (metadata
++	// + head/tail sample of the source) detects content changes; if the bytes are
++	// unchanged since the last upload at this address, the previously computed full
++	// hash is reused instead of re-scanning the whole image. This removes the dominant
++	// per-frame cost when a texture is re-uploaded every frame.
++	u64 hash_texture_cached(u32 rsx_addr, u32 gcm_format, u16 width, u16 height, u16 mipmaps,
++		const std::vector<rsx::subresource_layout>& layout);
++
++	// If dumping is enabled and this hash hasn't been dumped yet, decode mip-0 to
++	// RGBA8 and write it to the dump folder. No-op for unsupported formats.
++	void dump_texture(u64 hash, u32 gcm_format, u16 width, u16 height, bool swizzled,
++		const std::vector<rsx::subresource_layout>& layout);
++
++	// A decoded replacement image with a full mip chain. Each entry of `mips` is one
++	// mip level as A8R8G8B8 guest-order bytes ([A,R,G,B] per texel); mips[0] is the
++	// base level (width x height), mips[i] is (width>>i) x (height>>i). Owned by the
++	// internal cache (valid for the process lifetime).
++	struct replacement
++	{
++		u16 width = 0;
++		u16 height = 0;
++		const std::vector<std::vector<u8>>* mips = nullptr;
++	};
++
++	// Cheap (O(1), no disk I/O) pre-check: is there any replacement PNG whose
++	// dimensions are exactly width x height? Because replacements are 1:1, a texture
++	// with no dimension match can never be replaced, so callers can skip the
++	// (O(texture size)) content hash entirely. The replacement folder is scanned
++	// once and cached; reset() forces a rescan.
++	bool has_replacement_for_dims(u16 width, u16 height);
++
++	// Look up a replacement PNG for this hash. Decodes + builds `mip_count` mip levels
++	// and caches on first hit. Returns true and fills `out` if a replacement exists.
++	bool get_replacement(u64 hash, u16 mip_count, replacement& out);
++
++	// Reset per-title state (cached title id, dumped set, replacement cache).
++	void reset();
++}
+diff --git a/app/src/main/cpp/rpcs3/rpcs3/Emu/RSX/Common/texture_replace.cpp b/app/src/main/cpp/rpcs3/rpcs3/Emu/RSX/Common/texture_replace.cpp
+new file mode 100644
+index 00000000..2b1bd582
+--- /dev/null
++++ b/app/src/main/cpp/rpcs3/rpcs3/Emu/RSX/Common/texture_replace.cpp
+@@ -0,0 +1,576 @@
++#include "stdafx.h"
++#include "texture_replace.h"
++
++#include "Emu/System.h"
++#include "Utilities/File.h"
++#include "../rsx_utils.h"
++#include "../gcm_enums.h"
++#include "3rdparty/bcdec/bcdec.hpp"
++
++#include <mutex>
++#include <unordered_map>
++#include <unordered_set>
++#include <string>
++#include <algorithm>
++
++// stb_image (decode) implementation lives in stb_image.cpp; we only need the
++// declarations here. stb_image_write has no implementation TU anywhere, so we
++// provide it here exactly once. Silence the header's warnings like stb_image.cpp.
++#ifdef _MSC_VER
++#pragma warning(push, 0)
++#include <stb_image.h>
++#define STB_IMAGE_WRITE_IMPLEMENTATION
++#include <stb_image_write.h>
++#pragma warning(pop)
++#else
++#pragma GCC diagnostic push
++#pragma GCC diagnostic ignored "-Wall"
++#pragma GCC diagnostic ignored "-Wextra"
++#pragma GCC diagnostic ignored "-Wcast-qual"
++#pragma GCC diagnostic ignored "-Wsign-compare"
++#include <stb_image.h>
++#define STB_IMAGE_WRITE_IMPLEMENTATION
++#include <stb_image_write.h>
++#pragma GCC diagnostic pop
++#endif
++
++LOG_CHANNEL(tex_repl_log, "TEX");
++
++namespace rsx::texture_replace
++{
++	namespace
++	{
++		std::mutex g_mutex;
++		std::string g_title;                                     // cached title id
++		std::unordered_set<u64> g_dumped;                        // hashes written this session
++		std::unordered_map<u64, std::vector<std::vector<u8>>> g_replacements; // hash -> A8R8G8B8 mip chain
++		std::unordered_map<u64, std::pair<u16, u16>> g_replacement_dims;
++
++		// Directory pre-scan (done once, cached until reset()). Lets the hot path
++		// answer "does a replacement exist?" from memory instead of hitting the disk
++		// (fs::exists) for every uploaded texture.
++		bool g_scanned = false;
++		std::unordered_set<u64> g_avail_hashes;                  // hashes present as replacement PNGs
++		std::unordered_set<u32> g_avail_dims;                    // (width<<16)|height present among replacements
++
++		// Per-address memo of the expensive full-content hash. Keyed by guest address;
++		// value is {cheap fingerprint, full hash}. If the fingerprint still matches, the
++		// bytes are unchanged and the full hash can be reused without re-scanning.
++		std::unordered_map<u32, std::pair<u64, u64>> g_hash_cache;
++
++		inline u32 pack_dims(u16 w, u16 h) { return (static_cast<u32>(w) << 16) | h; }
++
++		// Box-filter (2x2 average) downscale of an A8R8G8B8 image to half size (min 1).
++		// Averaging is per-channel, so it works regardless of channel order.
++		std::vector<u8> downscale_half(const std::vector<u8>& src, u32 sw, u32 sh)
++		{
++			const u32 dw = std::max(1u, sw / 2);
++			const u32 dh = std::max(1u, sh / 2);
++			std::vector<u8> dst(usz(dw) * dh * 4);
++			for (u32 y = 0; y < dh; y++)
++			{
++				const u32 sy0 = std::min(y * 2, sh - 1);
++				const u32 sy1 = std::min(sy0 + 1, sh - 1);
++				for (u32 x = 0; x < dw; x++)
++				{
++					const u32 sx0 = std::min(x * 2, sw - 1);
++					const u32 sx1 = std::min(sx0 + 1, sw - 1);
++					for (u32 c = 0; c < 4; c++)
++					{
++						const u32 a = src[(usz(sy0) * sw + sx0) * 4 + c];
++						const u32 b = src[(usz(sy0) * sw + sx1) * 4 + c];
++						const u32 e = src[(usz(sy1) * sw + sx0) * 4 + c];
++						const u32 f = src[(usz(sy1) * sw + sx1) * 4 + c];
++						dst[(usz(y) * dw + x) * 4 + c] = static_cast<u8>((a + b + e + f + 2) / 4);
++					}
++				}
++			}
++			return dst;
++		}
++
++		const std::string& title_id()
++		{
++			if (g_title.empty())
++			{
++				g_title = Emu.GetTitleID();
++				if (g_title.empty())
++				{
++					g_title = "unknown";
++				}
++			}
++			return g_title;
++		}
++
++		std::string config_root()
++		{
++			std::string dir = fs::get_config_dir();
++			if (!dir.empty() && dir.back() != '/' && dir.back() != '\\')
++			{
++				dir += '/';
++			}
++			return dir;
++		}
++
++		std::string dump_dir()    { return config_root() + "texture_dump/" + title_id() + "/"; }
++		std::string replace_dir() { return config_root() + "texture_replace/" + title_id() + "/"; }
++
++		std::string hash_name(u64 hash) { return fmt::format("%016x", hash); }
++
++		// Parse a "<16 lowercase/upper hex>.png" file name into its hash. Returns false
++		// for anything that isn't exactly one of our replacement file names.
++		bool parse_hash_name(const std::string& name, u64& out)
++		{
++			if (name.size() != 20 || name.compare(16, 4, ".png") != 0)
++			{
++				return false;
++			}
++			u64 v = 0;
++			for (int i = 0; i < 16; i++)
++			{
++				const char c = name[i];
++				u32 d;
++				if (c >= '0' && c <= '9')      d = c - '0';
++				else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
++				else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
++				else return false;
++				v = (v << 4) | d;
++			}
++			out = v;
++			return true;
++		}
++
++		// Scan the replacement folder once, recording which hashes exist and which
++		// dimensions occur (PNG header read only). Caller must hold g_mutex.
++		void ensure_scanned()
++		{
++			if (g_scanned)
++			{
++				return;
++			}
++			g_scanned = true;
++			g_avail_hashes.clear();
++			g_avail_dims.clear();
++
++			const std::string dir = replace_dir();
++			if (!fs::is_dir(dir))
++			{
++				return;
++			}
++
++			for (const auto& entry : fs::dir(dir))
++			{
++				if (entry.is_directory)
++				{
++					continue;
++				}
++				u64 hv = 0;
++				if (!parse_hash_name(entry.name, hv))
++				{
++					continue;
++				}
++				g_avail_hashes.insert(hv);
++
++				int w = 0, h = 0, comp = 0;
++				if (stbi_info((dir + entry.name).c_str(), &w, &h, &comp) && w > 0 && h > 0)
++				{
++					g_avail_dims.insert(pack_dims(static_cast<u16>(w), static_cast<u16>(h)));
++				}
++			}
++
++			tex_repl_log.notice("Scanned %u replacement textures (%u distinct sizes) in %s",
++				static_cast<u32>(g_avail_hashes.size()), static_cast<u32>(g_avail_dims.size()), dir);
++		}
++
++		// ---- pixel expansion helpers ------------------------------------------------
++		inline u8 expand5(u32 v) { return static_cast<u8>((v << 3) | (v >> 2)); }
++		inline u8 expand6(u32 v) { return static_cast<u8>((v << 2) | (v >> 4)); }
++		inline u8 expand4(u32 v) { return static_cast<u8>(v * 17); }
++		inline u8 expand1(u32 v) { return v ? 255 : 0; }
++
++		// Decode mip-0 of a guest texture to a tightly-packed RGBA8 buffer.
++		// Returns false for formats we don't (yet) handle.
++		bool decode_to_rgba(u32 gcm_format, u16 width, u16 height, bool swizzled,
++			const rsx::subresource_layout& sl, std::vector<u8>& out)
++		{
++			const u8* const src = sl.data.data<u8>();
++			if (!src || width == 0 || height == 0)
++			{
++				return false;
++			}
++
++			out.assign(usz(width) * height * 4, 0);
++			auto store = [&](u32 x, u32 y, u8 r, u8 g, u8 b, u8 a)
++			{
++				u8* p = out.data() + (usz(y) * width + x) * 4;
++				p[0] = r; p[1] = g; p[2] = b; p[3] = a;
++			};
++
++			switch (gcm_format)
++			{
++			// ---- 32bpp ------------------------------------------------------------
++			case CELL_GCM_TEXTURE_A8R8G8B8:
++			case CELL_GCM_TEXTURE_D8R8G8B8:
++			{
++				const bool opaque = (gcm_format == CELL_GCM_TEXTURE_D8R8G8B8);
++				std::vector<u32> linear;
++				const u8* base = src;
++				u32 pitch_bytes = sl.pitch_in_block * 4;
++				if (swizzled)
++				{
++					linear.resize(usz(width) * height);
++					rsx::convert_linear_swizzle<u32, true>(src, linear.data(), width, height, u32(width) * 4);
++					base = reinterpret_cast<const u8*>(linear.data());
++					pitch_bytes = u32(width) * 4;
++				}
++				for (u32 y = 0; y < height; y++)
++				{
++					const u8* row = base + usz(y) * pitch_bytes;
++					for (u32 x = 0; x < width; x++)
++					{
++						const u8* t = row + x * 4; // big-endian ARGB => [A,R,G,B]
++						store(x, y, t[1], t[2], t[3], opaque ? 255 : t[0]);
++					}
++				}
++				return true;
++			}
++			// ---- 16bpp ------------------------------------------------------------
++			case CELL_GCM_TEXTURE_R5G6B5:
++			case CELL_GCM_TEXTURE_A1R5G5B5:
++			case CELL_GCM_TEXTURE_D1R5G5B5:
++			case CELL_GCM_TEXTURE_A4R4G4B4:
++			case CELL_GCM_TEXTURE_R5G5B5A1:
++			case CELL_GCM_TEXTURE_G8B8:
++			{
++				std::vector<u16> linear;
++				const u8* base = src;
++				u32 pitch_bytes = sl.pitch_in_block * 2;
++				if (swizzled)
++				{
++					linear.resize(usz(width) * height);
++					rsx::convert_linear_swizzle<u16, true>(src, linear.data(), width, height, u32(width) * 2);
++					base = reinterpret_cast<const u8*>(linear.data());
++					pitch_bytes = u32(width) * 2;
++				}
++				for (u32 y = 0; y < height; y++)
++				{
++					const u8* row = base + usz(y) * pitch_bytes;
++					for (u32 x = 0; x < width; x++)
++					{
++						const u8* t = row + x * 2;
++						const u32 v = (u32(t[0]) << 8) | t[1]; // big-endian u16
++						switch (gcm_format)
++						{
++						case CELL_GCM_TEXTURE_R5G6B5:
++							store(x, y, expand5(v >> 11), expand6((v >> 5) & 0x3f), expand5(v & 0x1f), 255);
++							break;
++						case CELL_GCM_TEXTURE_A1R5G5B5:
++							store(x, y, expand5((v >> 10) & 0x1f), expand5((v >> 5) & 0x1f), expand5(v & 0x1f), expand1(v >> 15));
++							break;
++						case CELL_GCM_TEXTURE_D1R5G5B5:
++							store(x, y, expand5((v >> 10) & 0x1f), expand5((v >> 5) & 0x1f), expand5(v & 0x1f), 255);
++							break;
++						case CELL_GCM_TEXTURE_A4R4G4B4:
++							store(x, y, expand4((v >> 8) & 0xf), expand4((v >> 4) & 0xf), expand4(v & 0xf), expand4(v >> 12));
++							break;
++						case CELL_GCM_TEXTURE_R5G5B5A1:
++							store(x, y, expand5((v >> 11) & 0x1f), expand5((v >> 6) & 0x1f), expand5((v >> 1) & 0x1f), expand1(v & 1));
++							break;
++						case CELL_GCM_TEXTURE_G8B8:
++							store(x, y, t[0], t[1], 0, 255);
++							break;
++						default: break;
++						}
++					}
++				}
++				return true;
++			}
++			// ---- 8bpp -------------------------------------------------------------
++			case CELL_GCM_TEXTURE_B8:
++			{
++				std::vector<u8> linear;
++				const u8* base = src;
++				u32 pitch_bytes = sl.pitch_in_block;
++				if (swizzled)
++				{
++					linear.resize(usz(width) * height);
++					rsx::convert_linear_swizzle<u8, true>(src, linear.data(), width, height, width);
++					base = linear.data();
++					pitch_bytes = width;
++				}
++				for (u32 y = 0; y < height; y++)
++				{
++					const u8* row = base + usz(y) * pitch_bytes;
++					for (u32 x = 0; x < width; x++)
++					{
++						const u8 l = row[x];
++						store(x, y, l, l, l, 255); // luminance
++					}
++				}
++				return true;
++			}
++			// ---- compressed (DXT / BCn) ------------------------------------------
++			case CELL_GCM_TEXTURE_COMPRESSED_DXT1:
++			case CELL_GCM_TEXTURE_COMPRESSED_DXT23:
++			case CELL_GCM_TEXTURE_COMPRESSED_DXT45:
++			{
++				const u32 block_bytes = (gcm_format == CELL_GCM_TEXTURE_COMPRESSED_DXT1) ? 8u : 16u;
++				const u32 blocks_w = (width + 3) / 4;
++				const u32 blocks_h = (height + 3) / 4;
++				const u32 src_pitch = sl.pitch_in_block ? sl.pitch_in_block * block_bytes : blocks_w * block_bytes;
++				u8 block_rgba[4 * 4 * 4];
++				for (u32 by = 0; by < blocks_h; by++)
++				{
++					for (u32 bx = 0; bx < blocks_w; bx++)
++					{
++						const u8* cblock = src + usz(by) * src_pitch + bx * block_bytes;
++						switch (gcm_format)
++						{
++						case CELL_GCM_TEXTURE_COMPRESSED_DXT1:  bcdec_bc1<false>(cblock, block_rgba, 4 * 4); break;
++						case CELL_GCM_TEXTURE_COMPRESSED_DXT23: bcdec_bc2<false>(cblock, block_rgba, 4 * 4); break;
++						case CELL_GCM_TEXTURE_COMPRESSED_DXT45: bcdec_bc3<false>(cblock, block_rgba, 4 * 4); break;
++						default: break;
++						}
++						for (u32 ry = 0; ry < 4; ry++)
++						{
++							const u32 py = by * 4 + ry;
++							if (py >= height) break;
++							for (u32 rx = 0; rx < 4; rx++)
++							{
++								const u32 px = bx * 4 + rx;
++								if (px >= width) continue;
++								const u8* s = block_rgba + (ry * 4 + rx) * 4;
++								store(px, py, s[0], s[1], s[2], s[3]);
++							}
++						}
++					}
++				}
++				return true;
++			}
++			default:
++				return false;
++			}
++		}
++	} // namespace
++
++	u64 hash_texture(u32 gcm_format, u16 width, u16 height, u16 mipmaps,
++		const std::vector<rsx::subresource_layout>& layout)
++	{
++		// FNV-1a over the mip-0 source bytes, mixed with key metadata.
++		constexpr u64 fnv_offset = 14695981039346656037ull;
++		constexpr u64 fnv_prime  = 1099511628211ull;
++
++		u64 h = fnv_offset;
++		auto mix = [&](u64 v)
++		{
++			for (int i = 0; i < 8; i++)
++			{
++				h ^= (v >> (i * 8)) & 0xff;
++				h *= fnv_prime;
++			}
++		};
++
++		mix(gcm_format);
++		mix(width);
++		mix(height);
++		mix(mipmaps);
++
++		if (!layout.empty())
++		{
++			auto [ptr, size] = layout.front().data.raw();
++			const u8* bytes = static_cast<const u8*>(ptr);
++			if (bytes && size)
++			{
++				for (usz i = 0; i < size; i++)
++				{
++					h ^= bytes[i];
++					h *= fnv_prime;
++				}
++			}
++		}
++
++		return h;
++	}
++
++	u64 hash_texture_cached(u32 rsx_addr, u32 gcm_format, u16 width, u16 height, u16 mipmaps,
++		const std::vector<rsx::subresource_layout>& layout)
++	{
++		// Cheap fingerprint: metadata + a small head/tail sample of the source bytes.
++		// Enough to notice a texture's contents changing without touching every byte.
++		constexpr u64 fnv_offset = 14695981039346656037ull;
++		constexpr u64 fnv_prime  = 1099511628211ull;
++		u64 fp = fnv_offset;
++		auto mix8 = [&](u64 v) { for (int i = 0; i < 8; i++) { fp ^= (v >> (i * 8)) & 0xff; fp *= fnv_prime; } };
++		mix8(gcm_format); mix8(width); mix8(height); mix8(mipmaps);
++
++		if (!layout.empty())
++		{
++			auto [ptr, size] = layout.front().data.raw();
++			const u8* bytes = static_cast<const u8*>(ptr);
++			if (bytes && size)
++			{
++				mix8(size);
++				constexpr usz sample = 128;
++				const usz head = std::min<usz>(size, sample);
++				for (usz i = 0; i < head; i++)          { fp ^= bytes[i]; fp *= fnv_prime; }
++				for (usz i = size - std::min<usz>(size, sample); i < size; i++) { fp ^= bytes[i]; fp *= fnv_prime; }
++			}
++		}
++
++		{
++			std::lock_guard lock(g_mutex);
++			if (auto it = g_hash_cache.find(rsx_addr); it != g_hash_cache.end() && it->second.first == fp)
++			{
++				return it->second.second; // bytes unchanged -> reuse full hash
++			}
++		}
++
++		const u64 full = hash_texture(gcm_format, width, height, mipmaps, layout);
++
++		{
++			std::lock_guard lock(g_mutex);
++			g_hash_cache[rsx_addr] = { fp, full };
++		}
++		return full;
++	}
++
++	void dump_texture(u64 hash, u32 gcm_format, u16 width, u16 height, bool swizzled,
++		const std::vector<rsx::subresource_layout>& layout)
++	{
++		if (layout.empty())
++		{
++			return;
++		}
++
++		{
++			std::lock_guard lock(g_mutex);
++			if (!g_dumped.insert(hash).second)
++			{
++				return; // already dumped this session
++			}
++		}
++
++		std::vector<u8> rgba;
++		if (!decode_to_rgba(gcm_format, width, height, swizzled, layout.front(), rgba))
++		{
++			tex_repl_log.trace("Skip dump of unsupported texture format 0x%x (%ux%u)", gcm_format, width, height);
++			return;
++		}
++
++		const std::string dir = dump_dir();
++		if (!fs::is_dir(dir) && !fs::create_path(dir))
++		{
++			tex_repl_log.error("Failed to create texture dump dir: %s", dir);
++			return;
++		}
++
++		const std::string path = dir + hash_name(hash) + ".png";
++		if (fs::exists(path))
++		{
++			return;
++		}
++
++		if (stbi_write_png(path.c_str(), width, height, 4, rgba.data(), int(width) * 4))
++		{
++			tex_repl_log.notice("Dumped texture %s (%ux%u, fmt 0x%x)", path, width, height, gcm_format);
++		}
++		else
++		{
++			tex_repl_log.error("Failed to write texture dump: %s", path);
++		}
++	}
++
++	bool has_replacement_for_dims(u16 width, u16 height)
++	{
++		std::lock_guard lock(g_mutex);
++		ensure_scanned();
++		return g_avail_dims.count(pack_dims(width, height)) != 0;
++	}
++
++	bool get_replacement(u64 hash, u16 mip_count, replacement& out)
++	{
++		std::lock_guard lock(g_mutex);
++
++		if (mip_count == 0)
++		{
++			mip_count = 1;
++		}
++
++		if (auto it = g_replacements.find(hash); it != g_replacements.end())
++		{
++			out.mips = &it->second;
++			out.width = g_replacement_dims[hash].first;
++			out.height = g_replacement_dims[hash].second;
++			return true;
++		}
++
++		ensure_scanned();
++		if (!g_avail_hashes.count(hash))
++		{
++			return false; // in-memory miss, no disk access
++		}
++
++		const std::string path = replace_dir() + hash_name(hash) + ".png";
++		int w = 0, h = 0, comp = 0;
++		stbi_uc* pixels = stbi_load(path.c_str(), &w, &h, &comp, 4); // force RGBA
++		if (!pixels || w <= 0 || h <= 0)
++		{
++			if (pixels) stbi_image_free(pixels);
++			tex_repl_log.error("Failed to decode replacement texture: %s", path);
++			g_avail_hashes.erase(hash); // don't retry a file we can't decode
++			return false;
++		}
++
++		// Convert RGBA -> A8R8G8B8 guest-order bytes ([A,R,G,B] per texel), which
++		// is what the normal CELL_GCM_TEXTURE_A8R8G8B8 upload path expects.
++		std::vector<u8> base(usz(w) * h * 4);
++		for (usz i = 0; i < usz(w) * h; i++)
++		{
++			const u8 r = pixels[i * 4 + 0];
++			const u8 g = pixels[i * 4 + 1];
++			const u8 b = pixels[i * 4 + 2];
++			const u8 a = pixels[i * 4 + 3];
++			base[i * 4 + 0] = a;
++			base[i * 4 + 1] = r;
++			base[i * 4 + 2] = g;
++			base[i * 4 + 3] = b;
++		}
++		stbi_image_free(pixels);
++
++		// Build a mip chain so the replacement image has the same mip count as the
++		// game's texture. Without this the cache sees a mip-count mismatch and
++		// destroys+recreates the section every lookup (memory churn -> OOM).
++		std::vector<std::vector<u8>> chain;
++		chain.reserve(mip_count);
++		chain.push_back(std::move(base));
++		u32 cw = static_cast<u32>(w), ch = static_cast<u32>(h);
++		while (chain.size() < mip_count && (cw > 1 || ch > 1))
++		{
++			chain.push_back(downscale_half(chain.back(), cw, ch));
++			cw = std::max(1u, cw / 2);
++			ch = std::max(1u, ch / 2);
++		}
++
++		auto& stored = g_replacements[hash];
++		stored = std::move(chain);
++		g_replacement_dims[hash] = { u16(w), u16(h) };
++
++		out.mips = &stored;
++		out.width = u16(w);
++		out.height = u16(h);
++		tex_repl_log.notice("Loaded replacement texture %s (%ux%u, %u mips)", path, w, h, static_cast<u32>(stored.size()));
++		return true;
++	}
++
++	void reset()
++	{
++		std::lock_guard lock(g_mutex);
++		g_title.clear();
++		g_dumped.clear();
++		g_replacements.clear();
++		g_replacement_dims.clear();
++		g_scanned = false;
++		g_avail_hashes.clear();
++		g_avail_dims.clear();
++		g_hash_cache.clear();
++	}
++}

@@ -142,6 +142,10 @@ struct cfg_root : cfg::node
 
 		cfg::_bool write_color_buffers{ this, "Write Color Buffers" };
 		cfg::_bool write_depth_buffer{ this, "Write Depth Buffer" };
+
+		// Texture dump / replacement (HD texture pack support)
+		cfg::_bool texture_dump{ this, "Texture Dump", false };          // Write game textures to disk as PNG (named by content hash)
+		cfg::_bool texture_replace{ this, "Texture Replacement", false }; // Load replacement PNGs from disk by matching content hash
 		cfg::_bool read_color_buffers{ this, "Read Color Buffers" };
 		cfg::_bool read_depth_buffer{ this, "Read Depth Buffer" };
 		cfg::_bool handle_tiled_memory{ this, "Handle RSX Memory Tiling", false, true };

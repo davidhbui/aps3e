@@ -78,6 +78,8 @@ public class EmulatorSettings extends AppCompatActivity {
     //static final String Video$Texture_Upload_Mode ="Video|Texture Upload Mode";
     static final String Core$Use_LLVM_CPU="Core|Use LLVM CPU";
     static final String Video$Write_Color_Buffers="Video|Write Color Buffers";
+    static final String Video$Texture_Dump="Video|Texture Dump";
+    static final String Video$Texture_Replacement="Video|Texture Replacement";
     static final String Video$Read_Color_Buffers="Video|Read Color Buffers";
     static final String Video$Strict_Rendering_Mode="Video|Strict Rendering Mode";
     static final String Video$Resolution_Scale="Video|Resolution Scale";
@@ -335,6 +337,8 @@ public class EmulatorSettings extends AppCompatActivity {
                     "Core|Enable Performance Report",
                     "Core|Assume External Debugger",
                     Video$Write_Color_Buffers,
+                    Video$Texture_Dump,
+                    Video$Texture_Replacement,
                     "Video|Write Depth Buffer",
                     Video$Read_Color_Buffers,
                     "Video|Read Depth Buffer",

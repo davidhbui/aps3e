@@ -3,6 +3,7 @@
 #include "VKTextureCache.h"
 #include "VKCompute.h"
 #include "VKAsyncScheduler.h"
+#include "Emu/RSX/Common/texture_replace.h"
 
 #include "util/asm.hpp"
 
@@ -1013,6 +1014,15 @@ namespace vk
 		const rsx::image_section_attributes_t search_desc = { .gcm_format = gcm_format, .width = width, .height = height, .depth = section_depth, .mipmaps = mipmaps };
 		const bool allow_dirty = (context != rsx::texture_upload_context::framebuffer_storage);
 		cached_texture_section& region = *find_cached_texture(rsx_range, search_desc, true, true, allow_dirty);
+
+		// A texture-replacement section is write-protected, but is_replacement() makes it
+		// match here when the game re-requests the same texture. Unprotect it so it can be
+		// reused in place (its replacement image is kept) instead of tripping !is_locked.
+		if (region.is_locked() && region.is_replacement())
+		{
+			region.unprotect();
+		}
+
 		ensure(!region.is_locked());
 
 		vk::viewable_image* image = nullptr;
@@ -1202,6 +1212,70 @@ namespace vk
 			}
 		}
 
+		// --- Texture dump / replacement -------------------------------------------------
+		// Only act on real sampled textures (not blit-engine or framebuffer sources).
+		std::vector<rsx::subresource_layout> replaced_layout;
+		bool use_replacement = false;
+		if (context == rsx::texture_upload_context::shader_read &&
+			(g_cfg.video.texture_dump || g_cfg.video.texture_replace) &&
+			!subresource_layout.empty())
+		{
+			// Fast gate: when only replacing (not dumping), skip the O(texture size)
+			// content hash unless some 1:1 replacement actually has these dimensions.
+			// This keeps the hot path free of hashing/disk work for the vast majority
+			// of textures that could never be replaced. Dumping still hashes everything.
+			const bool want_replace = g_cfg.video.texture_replace &&
+				type == rsx::texture_dimension_extended::texture_dimension_2d && // 2D only (cubemaps/3D have extra layers)
+				rsx::texture_replace::has_replacement_for_dims(width, height);
+
+			if (g_cfg.video.texture_dump || want_replace)
+			{
+			const u64 tex_hash = rsx::texture_replace::hash_texture_cached(rsx_range.start, gcm_format, width, height, mipmaps, subresource_layout);
+
+			if (g_cfg.video.texture_dump)
+			{
+				rsx::texture_replace::dump_texture(tex_hash, gcm_format, width, height, swizzled, subresource_layout);
+			}
+
+			rsx::texture_replace::replacement repl;
+			if (want_replace &&
+				rsx::texture_replace::get_replacement(tex_hash, mipmaps, repl) &&
+				repl.mips && !repl.mips->empty() &&
+				repl.width == width && repl.height == height) // 1:1 only: replacement must match the original texture's dimensions
+			{
+				// Substitute the pixels as A8R8G8B8 while keeping the original dimensions,
+				// depth, type and mip count (1:1), so the cache section stays consistent
+				// with the game's texture. Only the source pixel format changes.
+				pitch      = u32(width) * 4;
+				gcm_format = CELL_GCM_TEXTURE_A8R8G8B8;
+				swizzled   = false;
+
+				const u32 mip_levels = static_cast<u32>(repl.mips->size());
+				for (u32 i = 0; i < mip_levels; i++)
+				{
+					const std::vector<u8>& mip = (*repl.mips)[i];
+					const u16 mw = std::max<u16>(1, width >> i);
+					const u16 mh = std::max<u16>(1, height >> i);
+
+					rsx::subresource_layout sl{};
+					sl.data            = rsx::io_buffer(mip.data(), mip.size());
+					sl.width_in_texel  = mw;
+					sl.height_in_texel = mh;
+					sl.width_in_block  = mw;
+					sl.height_in_block = mh;
+					sl.depth           = 1;
+					sl.level           = static_cast<u16>(i);
+					sl.layer           = 0;
+					sl.border          = 0;
+					sl.pitch_in_block  = mw;
+					replaced_layout.push_back(sl);
+				}
+				mipmaps = static_cast<u16>(mip_levels);
+				use_replacement = true;
+			}
+			}
+		}
+
 		const bool upload_async = rsx::get_current_renderer()->get_backend_config().supports_asynchronous_compute;
 		rsx::flags32_t create_flags = 0;
 
@@ -1226,6 +1300,27 @@ namespace vk
 		auto image = section->get_raw_texture();
 		image->set_debug_name(fmt::format("Raw Texture @0x%x", rsx_range.start));
 
+		bool skip_replacement_upload = false;
+		if (use_replacement)
+		{
+			// If this section was already a replacement (reused across frames), its image
+			// still holds the replacement pixels — a game write only touches guest memory,
+			// not the GPU image — so re-uploading it every frame is redundant. Skip it.
+			skip_replacement_upload = section->is_replacement();
+
+			// Mark as a replacement section: matches() ignores the format check for it,
+			// so the game's original-format lookup still finds and REUSES this section
+			// (dimensions/mips already match) instead of re-creating it every frame.
+			section->set_is_replacement(true);
+
+			// IMPORTANT: keep the section write-protected (as create_new_texture set it up).
+			// The fast-path texture search (find_texture_from_range) only traverses locked
+			// sections and rejects any that fail sync_protection(), so an unprotected section
+			// is invisible to it — every sample would miss and re-upload (catastrophic churn).
+			// Left protected, a static replacement is a normal cache hit after the first frame;
+			// only if the game actually writes this texture's memory does it re-upload.
+		}
+
 		vk::enter_uninterruptible();
 
 		bool input_swizzled = swizzled;
@@ -1236,13 +1331,20 @@ namespace vk
 		}
 
 		rsx::flags32_t upload_command_flags = initialize_image_layout | upload_contents_inline;
-		if (context == rsx::texture_upload_context::shader_read && upload_async)
+		if (use_replacement)
+		{
+			// Replacement pixels live in a host heap buffer, not guest VM memory.
+			// source_is_userptr disables the zero-copy/DMA path (which derives a
+			// guest address from the source pointer) and forces a plain CPU copy.
+			upload_command_flags |= source_is_userptr;
+		}
+		else if (context == rsx::texture_upload_context::shader_read && upload_async)
 		{
 			upload_command_flags |= upload_contents_async;
 		}
 
 		std::vector<rsx::subresource_layout> tmp;
-		auto p_subresource_layout = &subresource_layout;
+		auto p_subresource_layout = use_replacement ? &replaced_layout : &subresource_layout;
 		u32 heap_align = upload_heap_align_default;
 
 		if (auto tiled_region = rsx::get_current_renderer()->get_tiled_memory_region(rsx_range);
@@ -1271,8 +1373,11 @@ namespace vk
 		}
 
 		const u16 layer_count = (type == rsx::texture_dimension_extended::texture_dimension_cubemap) ? 6 : 1;
-		vk::upload_image(cmd, image, *p_subresource_layout, gcm_format, input_swizzled, layer_count, image->aspect(),
-			*m_texture_upload_heap, heap_align, upload_command_flags);
+		if (!skip_replacement_upload)
+		{
+			vk::upload_image(cmd, image, *p_subresource_layout, gcm_format, input_swizzled, layer_count, image->aspect(),
+				*m_texture_upload_heap, heap_align, upload_command_flags);
+		}
 
 		vk::leave_uninterruptible();
 
@@ -1461,6 +1566,9 @@ namespace vk
 		m_formats_support = device.get_formats_support();
 		m_submit_queue = submit_queue;
 		m_texture_upload_heap = &upload_heap;
+
+		// Reset per-title texture dump/replacement state for the freshly booted game.
+		rsx::texture_replace::reset();
 	}
 
 	void texture_cache::destroy()

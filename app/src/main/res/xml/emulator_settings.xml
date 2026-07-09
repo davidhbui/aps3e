@@ -454,6 +454,18 @@
             app:key="Video|Write Depth Buffer" />
 
 
+        <aenu.preference.CheckBoxPreference app:title="@string/emulator_settings_video_texture_dump"
+            app:summary="@string/emulator_settings_video_texture_dump_summary"
+            app:iconSpaceReserved="false"
+            app:key="Video|Texture Dump" />
+
+
+        <aenu.preference.CheckBoxPreference app:title="@string/emulator_settings_video_texture_replace"
+            app:summary="@string/emulator_settings_video_texture_replace_summary"
+            app:iconSpaceReserved="false"
+            app:key="Video|Texture Replacement" />
+
+
         <aenu.preference.CheckBoxPreference app:title="@string/emulator_settings_video_read_color_buffers"
             app:iconSpaceReserved="false"
             app:key="Video|Read Color Buffers" />
